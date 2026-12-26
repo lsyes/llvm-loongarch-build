@@ -1,0 +1,335 @@
+name: Build LLVM for LoongArch64
+
+on:
+  workflow_dispatch:
+    inputs:
+      llvm_ref:
+        description: "llvm-project 分支名或完整 commit SHA"
+        default: "main"
+      targets:
+        description: "LLVM_TARGETS_TO_BUILD"
+        default: "LoongArch;X86;AArch64;RISCV;BPF"
+      debian_suite:
+        description: "loong64 sysroot 使用的 Debian 版本"
+        default: "forky"
+  schedule:
+    - cron: "0 18 * * 5"   # 每周六 02:00 (UTC+8)
+  push:
+    paths:
+      - ".github/workflows/build-llvm-loongarch64.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TRIPLE: loongarch64-unknown-linux-gnu
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+  CCACHE_COMPILERCHECK: content
+
+jobs:
+  # 固定 commit，保证两个阶段使用同一份源码（tablegen 必须匹配）
+  resolve:
+    runs-on: ubuntu-26.04
+    outputs:
+      sha: ${{ steps.r.outputs.sha }}
+    steps:
+      - id: r
+        env:
+          REF: ${{ inputs.llvm_ref || 'main' }}
+        run: |
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            sha="$REF"
+          else
+            sha=$(git ls-remote https://github.com/llvm/llvm-project "refs/heads/$REF" | cut -f1)
+          fi
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  # 阶段 1：用发行版 clang + lld 构建最新的宿主 clang/lld/tablegen
+  stage1:
+    needs: resolve
+    runs-on: ubuntu-26.04
+    timeout-minutes: 350
+    steps:
+      - name: 释放磁盘空间
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld ninja-build ccache zlib1g-dev libzstd-dev
+
+      - name: 拉取 LLVM 源码
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          git init -q llvm-project
+          git -C llvm-project fetch -q --depth=1 https://github.com/llvm/llvm-project "$SHA"
+          git -C llvm-project checkout -q FETCH_HEAD
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-host-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-host-
+
+      - name: 构建宿主工具链
+        run: |
+          cmake -G Ninja -S llvm-project/llvm -B build-host \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DLLVM_USE_LINKER=lld \
+            -DLLVM_CCACHE_BUILD=ON \
+            -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra;lld" \
+            -DLLVM_TARGETS_TO_BUILD="X86;LoongArch" \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_PARALLEL_LINK_JOBS=2
+          ninja -C build-host \
+            clang lld llvm-ar llvm-nm llvm-objcopy llvm-readobj llvm-config \
+            llvm-tblgen llvm-min-tblgen clang-tblgen clang-tidy-confusable-chars-gen
+
+      - uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: .ccache
+          key: ccache-host-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 打包宿主工具
+        run: |
+          cd build-host/bin
+          ln -sfn clang clang++
+          ln -sfn lld ld.lld
+          ln -sfn llvm-ar llvm-ranlib
+          ln -sfn llvm-objcopy llvm-strip
+          ln -sfn llvm-readobj llvm-readelf
+          find . -type f -executable -exec strip {} + || true
+          cd ..
+          tar -I 'zstd -T0' -cf ../host-tools.tar.zst bin lib/clang
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: host-tools
+          path: host-tools.tar.zst
+          compression-level: 0
+          retention-days: 3
+
+  # 阶段 2：用阶段 1 的 clang + lld 交叉编译到 loongarch64
+  cross:
+    needs: [resolve, stage1]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    env:
+      HOST_TOOLS: ${{ github.workspace }}/host
+      SYSROOT: ${{ github.workspace }}/sysroot
+      PREFIX: ${{ github.workspace }}/llvm-loongarch64
+      SHA: ${{ needs.resolve.outputs.sha }}
+      SUITE: ${{ inputs.debian_suite || 'forky' }}
+      TARGETS: ${{ inputs.targets || 'LoongArch;X86;AArch64;RISCV;BPF' }}
+    steps:
+      - name: 释放磁盘空间
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache mmdebstrap debian-archive-keyring qemu-user
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: host-tools
+
+      - name: 解包宿主工具
+        run: |
+          mkdir -p "$HOST_TOOLS"
+          tar -I zstd -xf host-tools.tar.zst -C "$HOST_TOOLS"
+          rm host-tools.tar.zst
+          "$HOST_TOOLS/bin/clang" --version
+          "$HOST_TOOLS/bin/ld.lld" --version
+
+      - name: 制作 loong64 sysroot
+        run: |
+          sudo mmdebstrap --variant=extract --architectures=loong64 \
+            --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+            --include=libc6-dev,linux-libc-dev,g++,zlib1g-dev,libzstd-dev \
+            "$SUITE" "$SYSROOT" http://deb.debian.org/debian
+
+          # merged-/usr 链接（libc.so 链接脚本依赖 /lib、/lib64）
+          for d in bin sbin lib lib64; do
+            if [[ ! -e "$SYSROOT/$d" && -d "$SYSROOT/usr/$d" ]]; then
+              sudo ln -s "usr/$d" "$SYSROOT/$d"
+            fi
+          done
+
+          # 绝对软链接改为相对链接，避免指向宿主机文件
+          sudo find "$SYSROOT" -type l -lname '/*' -print0 |
+            while IFS= read -r -d '' l; do
+              dst="$SYSROOT$(sudo readlink "$l")"
+              sudo ln -sfn "$(realpath -m -s --relative-to="$(dirname "$l")" "$dst")" "$l"
+            done
+          sudo chown -R "$(id -u):$(id -g)" "$SYSROOT"
+
+      - name: 生成 CMake toolchain 文件
+        run: |
+          cat > loongarch64.cmake <<'EOF'
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR loongarch64)
+          set(CMAKE_SYSROOT "$ENV{SYSROOT}")
+          set(H "$ENV{HOST_TOOLS}/bin")
+
+          foreach(lang C CXX ASM)
+            set(CMAKE_${lang}_COMPILER_TARGET "$ENV{TRIPLE}")
+          endforeach()
+          set(CMAKE_C_COMPILER "${H}/clang")
+          set(CMAKE_CXX_COMPILER "${H}/clang++")
+          set(CMAKE_ASM_COMPILER "${H}/clang")
+
+          set(CMAKE_AR "${H}/llvm-ar")
+          set(CMAKE_RANLIB "${H}/llvm-ranlib")
+          set(CMAKE_NM "${H}/llvm-nm")
+          set(CMAKE_OBJCOPY "${H}/llvm-objcopy")
+          set(CMAKE_STRIP "${H}/llvm-strip")
+          set(CMAKE_READELF "${H}/llvm-readelf")
+
+          foreach(kind EXE SHARED MODULE)
+            set(CMAKE_${kind}_LINKER_FLAGS_INIT "-fuse-ld=lld")
+          endforeach()
+
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          EOF
+
+      - name: 拉取 LLVM 源码
+        run: |
+          git init -q llvm-project
+          git -C llvm-project fetch -q --depth=1 https://github.com/llvm/llvm-project "$SHA"
+          git -C llvm-project checkout -q FETCH_HEAD
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-cross-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-cross-
+
+      - name: 交叉编译 LLVM / Clang / LLD
+        run: |
+          cmake -G Ninja -S llvm-project/llvm -B build-cross \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/loongarch64.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DLLVM_CCACHE_BUILD=ON \
+            -DLLVM_ENABLE_PROJECTS="clang;clang-tools-extra;lld" \
+            -DLLVM_TARGETS_TO_BUILD="$TARGETS" \
+            -DLLVM_HOST_TRIPLE="$TRIPLE" \
+            -DLLVM_DEFAULT_TARGET_TRIPLE="$TRIPLE" \
+            -DLLVM_NATIVE_TOOL_DIR="$HOST_TOOLS/bin" \
+            -DCROSS_TOOLCHAIN_FLAGS_NATIVE="-DCMAKE_C_COMPILER=$HOST_TOOLS/bin/clang;-DCMAKE_CXX_COMPILER=$HOST_TOOLS/bin/clang++" \
+            -DCLANG_DEFAULT_LINKER=lld \
+            -DLLVM_LINK_LLVM_DYLIB=ON \
+            -DLLVM_INSTALL_TOOLCHAIN_ONLY=ON \
+            -DLLVM_ENABLE_ZLIB=FORCE_ON \
+            -DLLVM_ENABLE_ZSTD=FORCE_ON \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_PARALLEL_LINK_JOBS=2
+          ninja -C build-cross
+          cmake --install build-cross --strip
+
+      - uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: .ccache
+          key: ccache-cross-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 交叉编译运行时库
+        run: |
+          rm -rf build-cross   # 腾出空间
+          res=$("$HOST_TOOLS/bin/clang" -print-resource-dir)
+          echo "CLANG_VER=${res##*/}" >> "$GITHUB_ENV"
+
+          cmake -G Ninja -S llvm-project/runtimes -B build-rt \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/loongarch64.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DLLVM_ENABLE_RUNTIMES="compiler-rt;libunwind;libcxxabi;libcxx" \
+            -DLLVM_DEFAULT_TARGET_TRIPLE="$TRIPLE" \
+            -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+            -DCOMPILER_RT_INCLUDE_TESTS=OFF \
+            -DCOMPILER_RT_INSTALL_PATH="lib/clang/${res##*/}"
+          ninja -C build-rt
+          cmake --install build-rt
+
+      - name: 用 QEMU 冒烟测试
+        run: |
+          run() { qemu-loongarch64 -L "$SYSROOT" "$@"; }
+
+          "$HOST_TOOLS/bin/llvm-readelf" -h "$PREFIX/bin/lld" | grep LoongArch
+          "$HOST_TOOLS/bin/llvm-readelf" -p .comment "$PREFIX/bin/lld"
+          run "$PREFIX/bin/clang" --version
+          run "$PREFIX/bin/ld.lld" --version
+
+          cat > hello.cpp <<'EOF'
+          #include <iostream>
+          int main() { std::cout << "hello loongarch\n"; }
+          EOF
+          # QEMU user 模式下 clang 无法直接拉起子进程链接器，
+          # 所以用产物 clang 编译，再用宿主 lld 链接
+          run "$PREFIX/bin/clang++" --sysroot="$SYSROOT" -O2 -c hello.cpp -o hello.o
+          "$HOST_TOOLS/bin/clang++" --target="$TRIPLE" --sysroot="$SYSROOT" \
+            -fuse-ld=lld -resource-dir="$PREFIX/lib/clang/$CLANG_VER" \
+            --rtlib=compiler-rt --unwindlib=libgcc hello.o -o hello
+          run ./hello
+
+      - name: 打包
+        id: pkg
+        run: |
+          {
+            echo "llvm-project: $SHA"
+            echo "triple: $TRIPLE"
+            echo "targets: $TARGETS"
+            echo "sysroot: Debian $SUITE loong64"
+            "$HOST_TOOLS/bin/llvm-readelf" -V "$PREFIX"/bin/lld "$PREFIX"/lib/libLLVM*.so* |
+              grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1 | sed 's/^/requires: /'
+          } | tee "$PREFIX/BUILD_INFO.txt"
+
+          name="llvm-loongarch64-$(date -u +%Y%m%d)-${SHA:0:12}"
+          tar -I 'xz -T0' -cf "$name.tar.xz" llvm-loongarch64
+          sha256sum "$name.tar.xz" > "$name.tar.xz.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.name }}.tar.xz*
+          compression-level: 0
+
+      - name: 发布 Release
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.pkg.outputs.name }}
+        run: |
+          gh release create "$NAME-r$GITHUB_RUN_NUMBER" \
+            "$NAME.tar.xz" "$NAME.tar.xz.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$NAME" --notes-file "$PREFIX/BUILD_INFO.txt"
