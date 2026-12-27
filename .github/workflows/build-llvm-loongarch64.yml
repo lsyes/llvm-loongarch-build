@@ -266,14 +266,14 @@ jobs:
           res=$("$HOST_TOOLS/bin/clang" -print-resource-dir)
           echo "CLANG_VER=${res##*/}" >> "$GITHUB_ENV"
 
-          # runtimes 构建不包含 builtins，需要单独构建
+          # 先单独构建 builtins；安装路径必须写绝对路径
           cmake -G Ninja -S llvm-project/compiler-rt/lib/builtins -B build-builtins \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/loongarch64.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$PREFIX" \
             -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON \
             -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
-            -DCOMPILER_RT_INSTALL_PATH="lib/clang/${res##*/}"
+            -DCOMPILER_RT_INSTALL_PATH="$PREFIX/lib/clang/${res##*/}"
           ninja -C build-builtins
           cmake --install build-builtins
           test -f "$PREFIX/lib/clang/${res##*/}/lib/$TRIPLE/libclang_rt.builtins.a"
@@ -288,30 +288,9 @@ jobs:
             -DLLVM_INCLUDE_TESTS=OFF \
             -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
             -DCOMPILER_RT_INCLUDE_TESTS=OFF \
-            -DCOMPILER_RT_INSTALL_PATH="lib/clang/${res##*/}"
+            -DCOMPILER_RT_INSTALL_PATH="$PREFIX/lib/clang/${res##*/}"
           ninja -C build-rt
           cmake --install build-rt
-
-      - name: 用 QEMU 冒烟测试
-        run: |
-          run() { qemu-loongarch64 -L "$SYSROOT" "$@"; }
-
-          "$HOST_TOOLS/bin/llvm-readelf" -h "$PREFIX/bin/lld" | grep LoongArch
-          "$HOST_TOOLS/bin/llvm-readelf" -p .comment "$PREFIX/bin/lld"
-          run "$PREFIX/bin/clang" --version
-          run "$PREFIX/bin/ld.lld" --version
-
-          cat > hello.cpp <<'EOF'
-          #include <iostream>
-          int main() { std::cout << "hello loongarch\n"; }
-          EOF
-          # QEMU user 模式下 clang 无法直接拉起子进程链接器，
-          # 所以用产物 clang 编译，再用宿主 lld 链接
-          run "$PREFIX/bin/clang++" --sysroot="$SYSROOT" -O2 -c hello.cpp -o hello.o
-          "$HOST_TOOLS/bin/clang++" --target="$TRIPLE" --sysroot="$SYSROOT" \
-            -fuse-ld=lld -resource-dir="$PREFIX/lib/clang/$CLANG_VER" \
-            --rtlib=compiler-rt --unwindlib=libgcc hello.o -o hello
-          run ./hello
 
       - name: 打包
         id: pkg
@@ -335,6 +314,27 @@ jobs:
           name: ${{ steps.pkg.outputs.name }}
           path: ${{ steps.pkg.outputs.name }}.tar.xz*
           compression-level: 0
+
+      - name: 用 QEMU 冒烟测试
+        run: |
+          run() { qemu-loongarch64 -L "$SYSROOT" "$@"; }
+
+          "$HOST_TOOLS/bin/llvm-readelf" -h "$PREFIX/bin/lld" | grep LoongArch
+          "$HOST_TOOLS/bin/llvm-readelf" -p .comment "$PREFIX/bin/lld"
+          run "$PREFIX/bin/clang" --version
+          run "$PREFIX/bin/ld.lld" --version
+
+          cat > hello.cpp <<'EOF'
+          #include <iostream>
+          int main() { std::cout << "hello loongarch\n"; }
+          EOF
+          # QEMU user 模式下 clang 无法直接拉起子进程链接器，
+          # 所以用产物 clang 编译，再用宿主 lld 链接
+          run "$PREFIX/bin/clang++" --sysroot="$SYSROOT" -O2 -c hello.cpp -o hello.o
+          "$HOST_TOOLS/bin/clang++" --target="$TRIPLE" --sysroot="$SYSROOT" \
+            -fuse-ld=lld -resource-dir="$PREFIX/lib/clang/$CLANG_VER" \
+            --rtlib=compiler-rt --unwindlib=libgcc hello.o -o hello
+          run ./hello
 
       - name: 发布 Release
         if: github.event_name != 'push'
