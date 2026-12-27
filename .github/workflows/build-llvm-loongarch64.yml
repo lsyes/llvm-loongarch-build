@@ -266,6 +266,18 @@ jobs:
           res=$("$HOST_TOOLS/bin/clang" -print-resource-dir)
           echo "CLANG_VER=${res##*/}" >> "$GITHUB_ENV"
 
+          # runtimes 构建不包含 builtins，需要单独构建
+          cmake -G Ninja -S llvm-project/compiler-rt/lib/builtins -B build-builtins \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/loongarch64.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON \
+            -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+            -DCOMPILER_RT_INSTALL_PATH="lib/clang/${res##*/}"
+          ninja -C build-builtins
+          cmake --install build-builtins
+          test -f "$PREFIX/lib/clang/${res##*/}/lib/$TRIPLE/libclang_rt.builtins.a"
+
           cmake -G Ninja -S llvm-project/runtimes -B build-rt \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/loongarch64.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
